@@ -1,0 +1,67 @@
+//@version=6
+indicator("NSE Nifty 200 Paper Desk v2.0 — Webhook Emitter", overlay=true)
+
+// === Desk Webhook Configuration ===
+webhookSecret = input.string("my_nse_secret_2026", "Webhook Secret")
+sectorTag     = input.string("IT", "Nifty 200 Sector Tag", options=["IT", "EXCHANGE_FINTECH", "PAINTS_CRUDE_SENSITIVE", "AUTO", "CONSUMER_DURABLES", "METALS", "BANKING", "INDEX", "NIFTY200"])
+productType   = input.string("INTRADAY_EQ", "Product Type", options=["INTRADAY_EQ", "MONTHLY_SWING_OPT", "CREDIT_SPREAD_OPT"])
+strategyTag   = input.string("ORB_MOMENTUM_V1", "Strategy Tag", options=["ORB_MOMENTUM_V1", "VWAP_PULLBACK_V1", "SECTOR_SYMPATHY_ORB", "MACRO_VWAP_BREAKDOWN", "OPTION_SELL_CREDIT_SPREAD"])
+lotsInput     = input.int(1, "Option Lots (Ignored for INTRADAY_EQ)", minval=1)
+rrMult        = input.float(2.5, "Target R:R Multiple", minval=1.5, step=0.5)
+
+// === Session ORB (09:15 - 09:30 IST) + Session VWAP + ATR ===
+newSession = ta.change(time("D", "0915-1530:23456", "Asia/Kolkata")) != 0
+orbWindow  = not na(time(timeframe.period, "0915-0930:23456", "Asia/Kolkata"))
+tradeHours = not na(time(timeframe.period, "0930-1445:23456", "Asia/Kolkata"))
+
+var float orbHigh = na
+var float orbLow  = na
+if newSession
+    orbHigh := high
+    orbLow  := low
+else if orbWindow
+    orbHigh := math.max(nz(orbHigh, high), high)
+    orbLow  := math.min(nz(orbLow, low), low)
+
+vwapVal = ta.vwap(hlc3)
+atrVal  = ta.atr(14)
+relVol  = volume / ta.sma(volume, 20)
+
+// === Confirmed Bar Signals (barstate.isconfirmed prevents repainting) ===
+longCond  = barstate.isconfirmed and tradeHours and not na(orbHigh) and close > orbHigh and close > vwapVal and relVol >= 1.5
+shortCond = barstate.isconfirmed and tradeHours and not na(orbLow)  and close < orbLow  and close < vwapVal and relVol >= 1.5
+
+longSL   = math.min(orbLow, close - 1.2 * atrVal)
+longRisk = math.max(close - longSL, syminfo.mintick * 5)
+longTgt  = close + longRisk * rrMult
+
+shortSL   = math.max(orbHigh, close + 1.2 * atrVal)
+shortRisk = math.max(shortSL - close, syminfo.mintick * 5)
+shortTgt  = close - shortRisk * rrMult
+
+plot(vwapVal, "Session VWAP", color=color.new(color.aqua, 0), linewidth=2)
+plot(orbHigh, "ORB High", color=color.new(color.green, 35), style=plot.style_stepline)
+plot(orbLow,  "ORB Low",  color=color.new(color.red, 35),   style=plot.style_stepline)
+
+plotshape(longCond,  "Long Desk Signal",  shape.triangleup,   location.belowbar, color.lime, size=size.small)
+plotshape(shortCond, "Short Desk Signal", shape.triangledown, location.abovebar, color.red,  size=size.small)
+
+f_build_payload(_side, _entry, _sl, _tgt, _reason) =>
+    '{"secret":"' + webhookSecret + '"' +
+    ',"symbol":"' + syminfo.ticker + '"' +
+    ',"sector":"' + sectorTag + '"' +
+    ',"product_type":"' + productType + '"' +
+    ',"side":"' + _side + '"' +
+    ',"strategy_name":"' + strategyTag + '"' +
+    ',"regime":"TREND"' +
+    ',"entry_price":' + str.tostring(_entry, "#.##") +
+    ',"stop_loss":' + str.tostring(_sl, "#.##") +
+    ',"target_price":' + str.tostring(_tgt, "#.##") +
+    ',"lots":' + str.tostring(lotsInput) +
+    ',"reason":"' + _reason + '"}'
+
+if longCond
+    alert(f_build_payload("BUY", close, longSL, longTgt, "TV v6 ORB+VWAP Breakout RVOL=" + str.tostring(relVol, "#.##")), alert.freq_once_per_bar_close)
+
+if shortCond
+    alert(f_build_payload("SELL", close, shortSL, shortTgt, "TV v6 ORB+VWAP Breakdown RVOL=" + str.tostring(relVol, "#.##")), alert.freq_once_per_bar_close)
