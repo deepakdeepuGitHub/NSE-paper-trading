@@ -1,0 +1,44 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Local environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local databases and database sidecar files
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+
+# Logs and generated reports
+*.log
+logs/
+htmlcov/
+.coverage
+.coverage.*
+
+# Build/package output
+build/
+dist/
+*.egg-info/
+
+# Editor and operating-system files
+.idea/
+.DS_Store
+Thumbs.db
