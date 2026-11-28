@@ -6,13 +6,16 @@ import feedparser
 import httpx
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import Date, DateTime, Float, Integer, String, Text, create_engine, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from nse_desk.app.config import get_settings
+from nse_desk.app.market_data import AngelOneMarketFeed, YahooNseMarketFeed
 from nse_desk.app.rotation_bridge import run_sector_rotation_cycle
 from nse_desk.app.regime_filter import evaluate_daily_regime
 from nse_desk.app.ws_router import LatencyProfiler, PostTradeTcaAuditor
@@ -41,6 +44,25 @@ heartbeat_guard = FeedHeartbeatGuard(max_stale_seconds=5.0)
 latency_profiler = LatencyProfiler()
 tca_auditor = PostTradeTcaAuditor()
 current_india_vix: Decimal = Decimal("13.50")
+
+feed_symbols = [x.strip() for x in settings.live_feed_symbols.split(",") if x.strip()]
+if settings.market_data_provider.lower() == "angelone":
+    live_feed = AngelOneMarketFeed(
+        symbols=feed_symbols,
+        poll_seconds=settings.live_feed_poll_seconds,
+        api_key=settings.angel_api_key,
+        client_code=settings.angel_client_code,
+        pin=settings.angel_pin,
+        totp_secret=settings.angel_totp_secret,
+        client_public_ip=settings.angel_client_public_ip,
+    )
+elif settings.market_data_provider.lower() == "yahoo":
+    live_feed = YahooNseMarketFeed(
+        symbols=feed_symbols,
+        poll_seconds=settings.live_feed_poll_seconds,
+    )
+else:
+    raise ValueError("MARKET_DATA_PROVIDER must be 'yahoo' or 'angelone'")
 
 
 class Base(DeclarativeBase):
@@ -203,12 +225,27 @@ def job_scheduled_sector_rotation() -> None:
     today = settings.now_ist().date()
     try:
         headlines = [r.title for r in db.query(RawNews).filter(RawNews.scan_date == today).all()]
-        # Hook: populate `live_ohlcv` from broker/data-vendor 5m candle cache when connected
-        live_ohlcv: dict = {}
+        live_ohlcv = {
+            symbol: [{"ts": datetime.now(settings.tz).isoformat(), **candle} for candle in candles[-12:]]
+            for symbol, candles in live_feed.ohlcv.items()
+        }
         if live_ohlcv:
             run_sector_rotation_cycle(db, ohlcv_by_symbol=live_ohlcv, headlines=headlines)
     finally:
         db.close()
+
+
+def refresh_live_market_data() -> dict:
+    global current_india_vix
+    if not settings.live_feed_enabled:
+        return {"status": "DISABLED"}
+
+    status = live_feed.poll()
+    vix = live_feed.get_quote("INDIA_VIX")
+    if vix:
+        current_india_vix = dec(vix["ltp"])
+        heartbeat_guard.beat(settings.now_ist())
+    return status
 
 
 scheduler = BackgroundScheduler(timezone=settings.tz)
@@ -220,6 +257,15 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(run_news_scan, CronTrigger(day_of_week="sun,mon,tue,wed,thu,fri", hour="7-14", minute="0,15,30,45", timezone=settings.tz), id="news_poller", replace_existing=True)
     scheduler.add_job(job_scheduled_sector_rotation, CronTrigger(day_of_week="mon,tue,wed,thu,fri", hour="9-14", minute="*/5", timezone=settings.tz), id="sector_rotation_5m", replace_existing=True)
     scheduler.add_job(job_eod_lifecycle_check, CronTrigger(day_of_week="mon,tue,wed,thu,fri", hour=15, minute=15, timezone=settings.tz), id="eod_1515", replace_existing=True)
+    if settings.live_feed_enabled:
+        scheduler.add_job(
+            refresh_live_market_data,
+            IntervalTrigger(seconds=live_feed.poll_seconds),
+            id="live_market_feed",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
     scheduler.start()
     yield
     scheduler.shutdown(wait=False)
@@ -286,6 +332,25 @@ def get_tca_summary():
     }
 
 
+@app.get("/market-data/status")
+def get_market_data_status():
+    status = live_feed.status()
+    status["heartbeat"] = heartbeat_guard.is_healthy(settings.now_ist())[1]
+    return status
+
+
+@app.get("/market-data/quotes")
+def get_market_data_quotes():
+    return {"quotes": live_feed.get_quotes(), "status": live_feed.status()}
+
+
+@app.post("/market-data/poll")
+def poll_market_data_now():
+    if not settings.live_feed_enabled:
+        return {"status": "DISABLED"}
+    return refresh_live_market_data()
+
+
 @app.post("/runs/news-scan")
 def trigger_news():
     return run_news_scan(force=True)
@@ -297,7 +362,11 @@ def submit_trade(req: SignalOrderReq, db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="Invalid secret")
 
     today = settings.now_ist().date()
-    today_trades = db.query(PaperPosition).filter(PaperPosition.trade_date == today).all()
+    today_trades = [
+        position
+        for position in db.query(PaperPosition).filter(PaperPosition.trade_date == today).all()
+        if position.exit_reason != "REPLAY_TARGET_HIT"
+    ]
     if len(today_trades) >= settings.max_trades_per_day:
         return {"status": "SKIPPED", "reason": f"Daily limit ({settings.max_trades_per_day}) reached"}
 
@@ -416,7 +485,7 @@ def trigger_sector_rotation_demo(db: Session = Depends(get_db)):
 
 
 @app.post("/runs/replay")
-def run_replay_stress_test(db: Session = Depends(get_db)):
+def run_replay_stress_test():
     samples = [
         ("TITAN", "CONSUMER_DURABLES", "INTRADAY_EQ", "BUY", "ORB_MOMENTUM_V1", "TREND", 3420.0, 3385.0, 3495.0, 3490.0, "Bullion surge ORB breakout"),
         ("JSWSTEEL", "METALS", "INTRADAY_EQ", "BUY", "VWAP_PULLBACK_V1", "TREND", 1018.0, 1006.0, 1045.0, 1042.0, "Metal sector VWAP reclaim"),
@@ -424,20 +493,31 @@ def run_replay_stress_test(db: Session = Depends(get_db)):
         ("ASIANPAINT", "PAINTS", "INTRADAY_EQ", "SELL", "MACRO_VWAP_BREAKDOWN", "TREND", 2480.0, 2508.0, 2420.0, 2425.0, "Brent crude spike breakdown"),
         ("NIFTY", "INDEX", "CREDIT_SPREAD_OPT", "SELL", "OPTION_SELL_CREDIT_SPREAD", "CHOP", 185.0, 260.0, 75.0, 82.0, "Defined-risk Bull Put Credit Spread"),
     ]
-    created = 0
-    for sym, sec, prod, side, strat, reg, entry, sl, tgt, exit_px, rsn in samples:
-        res = submit_trade(
-            SignalOrderReq(
-                secret=settings.tradingview_webhook_secret,
-                symbol=sym, sector=sec, product_type=prod, side=side,
-                strategy_name=strat, regime=reg, entry_price=entry, stop_loss=sl, target_price=tgt, reason=rsn,
-            ),
-            db=db,
-        )
-        if res.get("status") == "EXECUTED":
-            close_trade(res["trade_id"], CloseTradeReq(exit_price=exit_px, exit_reason="REPLAY_TARGET_HIT"), db=db)
-            created += 1
-    return {"status": "REPLAY_COMPLETE", "trades_simulated": created}
+    replay_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    try:
+        Base.metadata.create_all(bind=replay_engine)
+        replay_session_factory = sessionmaker(bind=replay_engine, autoflush=False, autocommit=False)
+        created = 0
+        with replay_session_factory() as replay_db:
+            for sym, sec, prod, side, strat, reg, entry, sl, tgt, exit_px, rsn in samples:
+                res = submit_trade(
+                    SignalOrderReq(
+                        secret=settings.tradingview_webhook_secret,
+                        symbol=sym, sector=sec, product_type=prod, side=side,
+                        strategy_name=strat, regime=reg, entry_price=entry, stop_loss=sl, target_price=tgt, reason=rsn,
+                    ),
+                    db=replay_db,
+                )
+                if res.get("status") == "EXECUTED":
+                    close_trade(res["trade_id"], CloseTradeReq(exit_price=exit_px, exit_reason="REPLAY_TARGET_HIT"), db=replay_db)
+                    created += 1
+        return {"status": "REPLAY_COMPLETE", "trades_simulated": created}
+    finally:
+        replay_engine.dispose()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -445,7 +525,21 @@ def run_replay_stress_test(db: Session = Depends(get_db)):
 def dashboard(db: Session = Depends(get_db)):
     today = settings.now_ist().date()
     brief = db.query(DailyBrief).filter(DailyBrief.brief_date == today).first()
-    positions = db.query(PaperPosition).filter(PaperPosition.trade_date == today).order_by(PaperPosition.id.desc()).all()
+    positions = [
+        position
+        for position in db.query(PaperPosition).filter(PaperPosition.trade_date == today).order_by(PaperPosition.id.desc()).all()
+        if position.exit_reason != "REPLAY_TARGET_HIT"
+    ]
+    market_status = live_feed.status()
+    market_quotes = live_feed.get_quotes()
+    market_rows = "".join(
+        f"<div class='bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2'>"
+        f"<div class='text-[11px] text-slate-400'>{symbol}</div>"
+        f"<div class='text-sm font-mono font-bold'>Rs {quote['ltp']:,.2f}</div>"
+        f"<div class='text-[10px] {'text-emerald-400' if quote['change_pct'] >= 0 else 'text-rose-400'}'>{quote['change_pct']:+.2f}%</div>"
+        f"</div>"
+        for symbol, quote in market_quotes.items()
+    ) or "<div class='text-xs text-slate-500'>No live quotes yet. Use 'Refresh Live Data'.</div>"
     closed = [p for p in positions if p.status == "CLOSED"]
     wins = [p for p in closed if p.net_pnl > 0]
     net_pnl = dec(sum(p.net_pnl for p in closed))
@@ -472,7 +566,7 @@ def dashboard(db: Session = Depends(get_db)):
         f"<div class='text-xs text-slate-300 mt-1'>{p.entry_reasoning}</div>"
         f"<div class='text-xs font-mono mt-1 {'text-emerald-400' if p.net_pnl >= 0 else 'text-rose-400'}'>Net P&L: Rs {p.net_pnl:+.2f} (Charges: Rs {p.total_charges:.2f})</div></div>"
         for p in positions
-    ) or "<div class='text-xs text-slate-500 py-4'>No trades executed yet today. Tap 'Run 10x Replay Test' to verify all engines.</div>"
+    ) or "<div class='text-xs text-slate-500 py-4'>No trades executed yet today. Run the five-scenario paper replay to verify the engines.</div>"
 
     return f"""<!doctype html>
 <html lang="en">
@@ -490,10 +584,12 @@ def dashboard(db: Session = Depends(get_db)):
       <p class="text-xs text-slate-400">Guard: <span class="text-emerald-400 font-semibold">{guard.reason}</span> · Risk/Trade: {guard.active_risk_pct}% · Sector Cap: {settings.max_per_sector}</p>
     </div>
     <div class="flex gap-2">
+      <button onclick="fetch('/market-data/poll',{{method:'POST'}}).then(()=>location.reload())"
+        class="bg-emerald-700 hover:bg-emerald-600 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold">Refresh Live Data</button>
       <button onclick="fetch('/runs/news-scan',{{method:'POST'}}).then(()=>location.reload())"
         class="bg-sky-600 hover:bg-sky-500 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold">Scan News</button>
       <button onclick="fetch('/runs/replay',{{method:'POST'}}).then(()=>location.reload())"
-        class="bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold">Run 10x Replay Test</button>
+        class="bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold">Run 5-Scenario Replay</button>
     </div>
   </div>
 
@@ -503,6 +599,18 @@ def dashboard(db: Session = Depends(get_db)):
     <div class="bg-slate-900 p-3.5 rounded-xl border border-slate-800"><div class="text-[11px] text-slate-400">MTM Profit Lock</div><div class="text-base font-bold font-mono text-sky-400">{f'Rs {float(guard.mtm_floor):,.0f}' if guard.mtm_floor else 'Armed @ +1.5%'}</div></div>
     <div class="bg-slate-900 p-3.5 rounded-xl border border-slate-800"><div class="text-[11px] text-slate-400">Win Rate</div><div class="text-base font-bold font-mono">{(len(wins)/len(closed)*100 if closed else 0):.0f}%</div></div>
     <div class="bg-slate-900 p-3.5 rounded-xl border border-slate-800"><div class="text-[11px] text-slate-400">NSE/SEBI Charges</div><div class="text-base font-bold font-mono text-amber-400">Rs {float(charges):,.2f}</div></div>
+  </div>
+
+  <div class="bg-slate-900/60 p-4 rounded-2xl border border-slate-800 mb-5">
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+      <h2 class="font-bold text-sm">Live Market Data</h2>
+      <div class="text-[11px] text-slate-400">
+        Provider: {market_status['provider']} ·
+        <span class="{'text-emerald-400' if market_status['connected'] else 'text-rose-400'} font-semibold">{market_status['symbols_with_quotes']}/{market_status['symbols_configured']} symbols connected</span>
+        · {market_status['last_success'] or 'Not refreshed'}
+      </div>
+    </div>
+    <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">{market_rows}</div>
   </div>
 
   {top_card}

@@ -29,6 +29,16 @@ class Settings(BaseSettings):
     telegram_chat_id: str = ""
     tradingview_webhook_secret: str = "my_nse_secret_2026"
 
+    live_feed_enabled: bool = True
+    live_feed_poll_seconds: int = 15
+    live_feed_symbols: str = "NIFTY,BANKNIFTY,RELIANCE,TCS,HDFCBANK,ICICIBANK,INFY,HCLTECH,ASIANPAINT,INDIA_VIX"
+    market_data_provider: str = "yahoo"
+    angel_api_key: str = ""
+    angel_client_code: str = ""
+    angel_pin: str = ""
+    angel_totp_secret: str = ""
+    angel_client_public_ip: str = ""
+
     @property
     def tz(self) -> ZoneInfo:
         return ZoneInfo(self.timezone)

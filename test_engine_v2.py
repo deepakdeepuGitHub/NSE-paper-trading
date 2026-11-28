@@ -238,6 +238,43 @@ class TestIntegratedEngineV2(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(is_physical_delivery_cutoff(date(2026, 11, 20), exp_nov_2026, is_index=True))
 
 
+    def test_replay_uses_isolated_paper_database(self) -> None:
+        from nse_desk.app.main import run_replay_stress_test
+
+        result = run_replay_stress_test()
+        self.assertEqual(result, {"status": "REPLAY_COMPLETE", "trades_simulated": 5})
+
+
+    def test_angel_one_feed_helpers_and_missing_credentials(self) -> None:
+        from nse_desk.app.market_data import AngelOneMarketFeed, _totp_at, resolve_angel_symbol_tokens
+
+        self.assertEqual(_totp_at("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59), "287082")
+        tokens, missing = resolve_angel_symbol_tokens(
+            [
+                {"exch_seg": "NSE", "symbol": "RELIANCE-EQ", "token": "2885"},
+                {"exch_seg": "NSE", "symbol": "Nifty 50", "name": "Nifty 50", "instrumenttype": "AMXIDX", "token": "99926000"},
+                {"exch_seg": "NFO", "symbol": "TCS-EQ", "token": "999"},
+            ],
+            ["RELIANCE", "NIFTY", "TCS"],
+        )
+        self.assertEqual(tokens, {"RELIANCE": "2885", "NIFTY": "99926000"})
+        self.assertEqual(missing, ["TCS"])
+
+        feed = AngelOneMarketFeed(
+            symbols=["RELIANCE"],
+            poll_seconds=15,
+            api_key="",
+            client_code="",
+            pin="",
+            totp_secret="",
+            client_public_ip="",
+        )
+        status = feed.poll()
+        self.assertFalse(status["enabled"])
+        self.assertFalse(status["connected"])
+        self.assertIn("ANGEL_API_KEY", status["last_error"])
+
+
 
     def test_sector_rotation_bridge_and_pine_schema(self) -> None:
         import ast

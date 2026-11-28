@@ -1,0 +1,33 @@
+services:
+  paper-trader:
+    image: ${DOCKERHUB_USERNAME:-local}/nse-paper-trader:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PORT:-8000}:8000"
+    environment:
+      DATABASE_URL: sqlite:////app/nse_desk/data/nse_paper_trader_v2.db
+      TIMEZONE: Asia/Kolkata
+      TRADINGVIEW_WEBHOOK_SECRET: ${TRADINGVIEW_WEBHOOK_SECRET:?Set TRADINGVIEW_WEBHOOK_SECRET in .env}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      LIVE_FEED_ENABLED: ${LIVE_FEED_ENABLED:-true}
+      LIVE_FEED_POLL_SECONDS: ${LIVE_FEED_POLL_SECONDS:-15}
+      LIVE_FEED_SYMBOLS: ${LIVE_FEED_SYMBOLS:-NIFTY,BANKNIFTY,RELIANCE,TCS,HDFCBANK,ICICIBANK,INFY,HCLTECH,ASIANPAINT,INDIA_VIX}
+    volumes:
+      - paper_trader_data:/app/nse_desk/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/dashboard', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  paper_trader_data:

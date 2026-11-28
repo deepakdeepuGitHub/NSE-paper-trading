@@ -1,7 +1,5 @@
-<<<<<<< HEAD
 # NSE-paper-trading
 paper trading
-=======
 # nifty200-paper-trader — Integrated v2 Release (All 14 Follow-Up Audit Fixes)
 
 ## Included Files (12 Files — Distinct from v1 Audit Patch)
@@ -23,4 +21,3 @@ paper trading
 14. `nse_desk/` & `run_nse_desk.py` — Hardened `nse_paper_trader_v2` FastAPI + SQLAlchemy/SQLite + APScheduler paper desk (`PortfolioStabilizer` MTM profit lock, `-2%` daily kill switch, sector/underlying concentration caps, `07:00–09:00 IST` Sun–Fri RSS news brief, `15:15 IST` EOD square-off & T-2 physical delivery cutoff, and responsive Tailwind dashboard).
 15. `nse_desk/app/rotation_bridge.py` & `nse_desk/tv_nse_desk_webhook_v6.pine` — Connects `SectorRotationDetector` to `nse_desk`'s `PortfolioStabilizer` (5-min scheduled scanner + `/runs/sector-rotation` endpoint + dashboard button) and provides a non-repainting TradingView Pine Script v6 webhook emitter.
 16. `nse_desk/app/regime_filter.py`, `nse_desk/app/ws_router.py`, & VIX/Heartbeat hardening — Adds dynamic India VIX risk & slippage multipliers (`cost_calculator.py` & `stabilizer.py`), `FeedHeartbeatGuard` stale-feed circuit breaker, multi-timeframe Daily EMA20/EMA50 + ADX14 regime filter, persistent `AsyncWebSocketTickRouter` with `LatencyProfiler`, and `PostTradeTcaAuditor` (`/telemetry/feed`, `/telemetry/tca`).
->>>>>>> origin/master
