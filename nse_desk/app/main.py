@@ -362,11 +362,7 @@ def submit_trade(req: SignalOrderReq, db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="Invalid secret")
 
     today = settings.now_ist().date()
-    today_trades = [
-        position
-        for position in db.query(PaperPosition).filter(PaperPosition.trade_date == today).all()
-        if position.exit_reason != "REPLAY_TARGET_HIT"
-    ]
+    today_trades = db.query(PaperPosition).filter(PaperPosition.trade_date == today).all()
     if len(today_trades) >= settings.max_trades_per_day:
         return {"status": "SKIPPED", "reason": f"Daily limit ({settings.max_trades_per_day}) reached"}
 
@@ -493,31 +489,33 @@ def run_replay_stress_test():
         ("ASIANPAINT", "PAINTS", "INTRADAY_EQ", "SELL", "MACRO_VWAP_BREAKDOWN", "TREND", 2480.0, 2508.0, 2420.0, 2425.0, "Brent crude spike breakdown"),
         ("NIFTY", "INDEX", "CREDIT_SPREAD_OPT", "SELL", "OPTION_SELL_CREDIT_SPREAD", "CHOP", 185.0, 260.0, 75.0, 82.0, "Defined-risk Bull Put Credit Spread"),
     ]
-    replay_engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+    db = SessionLocal()
+    today = settings.now_ist().date()
+    created = 0
     try:
-        Base.metadata.create_all(bind=replay_engine)
-        replay_session_factory = sessionmaker(bind=replay_engine, autoflush=False, autocommit=False)
-        created = 0
-        with replay_session_factory() as replay_db:
-            for sym, sec, prod, side, strat, reg, entry, sl, tgt, exit_px, rsn in samples:
-                res = submit_trade(
-                    SignalOrderReq(
-                        secret=settings.tradingview_webhook_secret,
-                        symbol=sym, sector=sec, product_type=prod, side=side,
-                        strategy_name=strat, regime=reg, entry_price=entry, stop_loss=sl, target_price=tgt, reason=rsn,
-                    ),
-                    db=replay_db,
-                )
-                if res.get("status") == "EXECUTED":
-                    close_trade(res["trade_id"], CloseTradeReq(exit_price=exit_px, exit_reason="REPLAY_TARGET_HIT"), db=replay_db)
-                    created += 1
+        previous_replays = db.query(PaperPosition).filter(
+            PaperPosition.trade_date == today,
+            PaperPosition.exit_reason == "REPLAY_TARGET_HIT",
+        ).all()
+        for position in previous_replays:
+            db.delete(position)
+        db.commit()
+
+        for sym, sec, prod, side, strat, reg, entry, sl, tgt, exit_px, rsn in samples:
+            res = submit_trade(
+                SignalOrderReq(
+                    secret=settings.tradingview_webhook_secret,
+                    symbol=sym, sector=sec, product_type=prod, side=side,
+                    strategy_name=strat, regime=reg, entry_price=entry, stop_loss=sl, target_price=tgt, reason=rsn,
+                ),
+                db=db,
+            )
+            if res.get("status") == "EXECUTED":
+                close_trade(res["trade_id"], CloseTradeReq(exit_price=exit_px, exit_reason="REPLAY_TARGET_HIT"), db=db)
+                created += 1
         return {"status": "REPLAY_COMPLETE", "trades_simulated": created}
     finally:
-        replay_engine.dispose()
+        db.close()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -528,7 +526,6 @@ def dashboard(db: Session = Depends(get_db)):
     positions = [
         position
         for position in db.query(PaperPosition).filter(PaperPosition.trade_date == today).order_by(PaperPosition.id.desc()).all()
-        if position.exit_reason != "REPLAY_TARGET_HIT"
     ]
     market_status = live_feed.status()
     market_quotes = live_feed.get_quotes()
@@ -584,12 +581,21 @@ def dashboard(db: Session = Depends(get_db)):
       <p class="text-xs text-slate-400">Guard: <span class="text-emerald-400 font-semibold">{guard.reason}</span> · Risk/Trade: {guard.active_risk_pct}% · Sector Cap: {settings.max_per_sector}</p>
     </div>
     <div class="flex gap-2">
-      <button onclick="fetch('/market-data/poll',{{method:'POST'}}).then(()=>location.reload())"
-        class="bg-emerald-700 hover:bg-emerald-600 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold">Refresh Live Data</button>
-      <button onclick="fetch('/runs/news-scan',{{method:'POST'}}).then(()=>location.reload())"
-        class="bg-sky-600 hover:bg-sky-500 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold">Scan News</button>
-      <button onclick="fetch('/runs/replay',{{method:'POST'}}).then(()=>location.reload())"
-        class="bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold">Run 5-Scenario Replay</button>
+      <button id="market-refresh-button"
+        onclick="refreshMarketData()"
+        class="bg-emerald-700 hover:bg-emerald-600 disabled:opacity-60 disabled:cursor-not-allowed px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2">
+        <span id="market-refresh-label">Refresh Live Data</span>
+      </button>
+      <button id="news-scan-button"
+        onclick="scanNews()"
+        class="bg-sky-600 hover:bg-sky-500 disabled:opacity-60 disabled:cursor-not-allowed px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2">
+        <span id="news-scan-label">Scan News</span>
+      </button>
+      <button id="replay-button"
+        onclick="runReplay()"
+        class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 disabled:cursor-not-allowed px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2">
+        <span id="replay-label">Run 5-Scenario Replay</span>
+      </button>
     </div>
   </div>
 
@@ -625,5 +631,56 @@ def dashboard(db: Session = Depends(get_db)):
       <pre class="whitespace-pre-wrap text-xs text-slate-300 font-sans leading-relaxed">{brief.summary_markdown if brief else 'Tap "Scan News" or wait for the automatic 7:00 AM IST scan.'}</pre>
     </div>
   </div>
+  <script>
+    function setButtonLoading(buttonId, labelId, loadingText) {{
+      const button = document.getElementById(buttonId);
+      const label = document.getElementById(labelId);
+      button.disabled = true;
+      label.innerHTML = '<span class="inline-block h-3.5 w-3.5 rounded-full border-2 border-white/40 border-t-white animate-spin" aria-hidden="true"></span> ' + loadingText;
+      return {{ button, label }};
+    }}
+
+    async function runPostAndReload(url, buttonId, labelId, loadingText, defaultText) {{
+      const {{ button, label }} = setButtonLoading(buttonId, labelId, loadingText);
+      try {{
+        const response = await fetch(url, {{ method: 'POST' }});
+        if (!response.ok) {{
+          throw new Error('Request failed');
+        }}
+        location.reload();
+      }} catch (error) {{
+        button.disabled = false;
+        label.textContent = defaultText;
+        alert(error.message || 'Unable to complete request');
+      }}
+    }}
+
+    function refreshMarketData() {{
+      runPostAndReload('/market-data/poll', 'market-refresh-button', 'market-refresh-label', 'Refreshing...', 'Refresh Live Data');
+    }}
+
+    function scanNews() {{
+      runPostAndReload('/runs/news-scan', 'news-scan-button', 'news-scan-label', 'Scanning...', 'Scan News');
+    }}
+
+    async function runReplay() {{
+      const button = document.getElementById('replay-button');
+      const label = document.getElementById('replay-label');
+      button.disabled = true;
+      label.innerHTML = '<span class="inline-block h-3.5 w-3.5 rounded-full border-2 border-white/40 border-t-white animate-spin" aria-hidden="true"></span> Running scenarios...';
+
+      try {{
+        const response = await fetch('/runs/replay', {{ method: 'POST' }});
+        if (!response.ok) {{
+          throw new Error('Replay failed');
+        }}
+        location.reload();
+      }} catch (error) {{
+        button.disabled = false;
+        label.textContent = 'Run 5-Scenario Replay';
+        alert(error.message || 'Unable to run replay');
+      }}
+    }}
+  </script>
 </body>
 </html>"""
